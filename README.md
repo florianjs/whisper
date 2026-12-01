@@ -163,6 +163,10 @@ Whisper stacks independent protections. Each layer assumes the one before it may
   a reaction targets.
 - **Channel subscriptions use their own connection and Tor circuit**, so a relay can't tie
   "this pubkey" to "follows this channel" through the connection.
+- **What you send leaves on other connections than your inbox**, with no account attached and
+  their own Tor circuits, so a relay can't tie "this pubkey listens here" to "writes to that
+  pubkey" through the connection. Each message goes to three of the recipient's relays, not
+  all of them. Your own copy of it (for a later restore) follows after a random delay.
 
 ### 3. Network: Tor by default, fail-closed
 
@@ -231,6 +235,22 @@ Full analysis, with adversaries, assets and verified behaviour: **[docs/THREAT_M
   the exposure; it doesn't remove it.
 - **A global passive adversary** correlating Tor traffic timing is out of scope.
 - **The inbox subscription reveals your pubkey to your relays.** That's inherent to Nostr.
+- **No forward secrecy, no deniability.** Messages are encrypted with long-term keys: whoever
+  gets your identity key (the recovery phrase, or the key taken from a phone) can read every
+  past message a relay, or anyone who collected them, still holds. And a recipient can prove
+  you wrote what you sent them. Signal protects against both; Whisper doesn't yet.
+- **Anyone who knows your public key can watch your inbox fill up** on relays that hand out
+  messages without authentication, the default ones included: never the content or the
+  sender, but when messages arrive and how big they are. Watching two inboxes, the timing
+  hints at who talks to whom. The delay on your own copies blurs that, it doesn't remove it.
+- **A 6-digit PIN doesn't survive extraction of the app's data** from a rooted or forensically
+  unlocked phone: a million guesses are hours of computation. Choose a longer one (up to 12
+  digits) if that is your threat.
+- **Usernames are short fingerprints** (about 25 bits). Someone can generate a key that gives
+  the same username as one of your contacts: only the safety number proves who they are.
+- **The iPhone build isn't signed by the project** (SideStore signs it with your Apple ID).
+  Its checksum is published next to it, so it catches a corrupted mirror, not a compromised
+  GitHub account. On Android, updates must carry the project's signing key.
 - **Group admins** decide membership; any member can leak content.
 - **A channel invite carries the read key.** No revocation yet. "From when they follow" only
   hides earlier posts in the app: that key still opens whatever a relay kept.
@@ -307,6 +327,8 @@ scripts/release.sh             # same, then tag and publish the GitHub release
 - [ ] Peer-to-peer over onion services
 - [ ] Local mesh for full internet shutdowns
 - [ ] Channel key rotation (invite revocation)
+- [ ] Forward secrecy (a ratchet on top of the gift wraps)
+- [ ] Checksums signed with a key kept off GitHub
 - [x] iOS, through SideStore / AltStore
 - [x] Signed APKs with published checksums on GitHub Releases
 - [ ] F-Droid
