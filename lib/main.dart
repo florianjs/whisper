@@ -17,11 +17,13 @@ import 'data/identity_store.dart';
 import 'data/key_vault.dart';
 import 'data/lockable_vault.dart';
 import 'data/notifier.dart';
+import 'data/outbox.dart';
 import 'data/message_store.dart';
 import 'data/native_biometrics.dart';
 import 'data/profile_store.dart';
 import 'data/relay_service.dart';
 import 'data/settings_store.dart';
+import 'data/temp_files.dart';
 import 'data/tor_service.dart';
 import 'data/update_service.dart';
 import 'l10n/app_localizations.dart';
@@ -81,7 +83,15 @@ Future<void> _start() async {
   await tor.init();
   final identity = IdentityStore(vault);
   final db = Db(vault);
-  final relays = RelayService(identity: identity, db: db);
+  final relays = RelayService(
+    identity: identity,
+    db: db,
+    // What goes to other people's relays: apart from the inbox connections,
+    // on its own Tor circuits.
+    outbox: RelayOutbox(
+      httpClient: () => torOverrides.isolated(ConnectProxy.outboxUser),
+    ),
+  );
   final messages = MessageStore(identity: identity, db: db, transport: relays);
   final settings = SettingsStore(db);
   // Channel subscriptions on their own connections and Tor circuits.
@@ -99,6 +109,20 @@ Future<void> _start() async {
     relayKeys = keys;
     relaysOnline = online;
   });
+  // Tor switched on or off: every socket opened on the other route goes, or
+  // it would keep that route (and, from direct to Tor, keep showing the
+  // phone's address to the relays) for as long as it lives. Switching rungs
+  // needs nothing here: stopping the proxy cuts its tunnels.
+  var torWanted = tor.wanted;
+  tor.addListener(() {
+    if (tor.wanted == torWanted) return;
+    torWanted = tor.wanted;
+    unawaited(relays.reroute());
+    channelPool.reroute();
+  });
+  // A photo picked right before the app was killed is still in the temp
+  // directory, with its original metadata.
+  unawaited(TempFiles.purgePickedPhotos());
   if (!vault.isLocked) {
     // Hydrate before the first frame so the router never flashes onboarding
     // for an existing user, and so "block screenshots everywhere" holds from
@@ -184,6 +208,7 @@ Future<void> _start() async {
         clearNetworkState: () async {
           await TorService.clearDiskState();
           await updates.clearDownloads();
+          await TempFiles.purgePickedPhotos();
         },
       ),
       updates: updates,
@@ -398,22 +423,41 @@ class _WhisperAppState extends State<WhisperApp> {
 
   DateTime? _hiddenAt;
 
+  Timer? _lockTimer;
+
+  /// Locks when the delay runs out, not when the app is next shown: the
+  /// check in [_onShow] puts the lock screen up in time, but until then the
+  /// keys would stay in memory and the database open, for as long as the
+  /// app sits in the background (days, under the foreground service). Where
+  /// the system freezes the process the timer doesn't fire, and [_onShow]
+  /// still locks.
+  void _armLock() {
+    _lockTimer?.cancel();
+    final after = widget.vault.autoLockAfter;
+    if (after == Duration.zero) return widget.vault.lock();
+    _lockTimer = Timer(after, widget.vault.lock);
+  }
+
   void _onDetach() {
     widget.background?.setForeground(false);
     // Normally set by onHide already; never leave without a lock timestamp.
-    _hiddenAt ??= DateTime.now();
-    if (widget.vault.autoLockAfter == Duration.zero) widget.vault.lock();
+    if (_hiddenAt == null) {
+      _hiddenAt = DateTime.now();
+      _armLock();
+    }
   }
 
   void _onHide() {
     widget.background?.setForeground(false);
+    widget.relays.checkpoint();
     if (AutoLock.suspended) return;
     _hiddenAt = DateTime.now();
-    if (widget.vault.autoLockAfter == Duration.zero) widget.vault.lock();
+    _armLock();
   }
 
   void _onShow() {
     widget.background?.setForeground(true);
+    _lockTimer?.cancel();
     final hiddenAt = _hiddenAt;
     _hiddenAt = null;
     if (hiddenAt == null || AutoLock.suspended) return;
@@ -527,6 +571,7 @@ class _WhisperAppState extends State<WhisperApp> {
     widget.tor?.removeListener(_onTorChanged);
     widget.relays.removeListener(_retryWhenOnline);
     _network?.cancel();
+    _lockTimer?.cancel();
     _lifecycle.dispose();
     _router.dispose();
     super.dispose();

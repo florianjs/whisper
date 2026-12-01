@@ -1,5 +1,44 @@
 import 'dart:math';
 
+import 'package:ndk/ndk.dart' show Nip01Event;
+
+/// NIP-17 "DM relays" list: tells senders where to deliver our messages.
+const inboxListKind = 10050;
+
+/// Most relays taken from a contact's inbox list. Ours has 9; past that a
+/// list is noise, or a way to make this phone open sockets everywhere.
+const maxInboxRelays = 10;
+
+/// The inbox relays [pubkey] published, from what relays answered a lookup
+/// (signatures already checked). A relay may answer anything: without the
+/// author check, one malicious relay could hand over a list signed by its
+/// own key and reroute every message for a contact to relays of its choice,
+/// where they would vanish while showing as sent.
+List<String> inboxRelaysFrom(Iterable<Nip01Event> events, String pubkey) {
+  Nip01Event? newest;
+  for (final e in events) {
+    if (e.kind != inboxListKind || e.pubKey != pubkey) continue;
+    if (newest == null || e.createdAt > newest.createdAt) newest = e;
+  }
+  if (newest == null) return const [];
+  return <String>{
+    for (final t in newest.tags)
+      if (t.length > 1 && t[0] == 'relay') ?normalizeRelayUrl(t[1]),
+  }.take(maxInboxRelays).toList();
+}
+
+/// One entry per relay, from one entry per connection: a relay client may
+/// hold several connections to the same relay (one of them authenticated),
+/// and the relay is up if any of them is. Indexing by URL alone lets the
+/// last connection listed decide, and a healthy relay then flickers.
+Map<String, bool> connectedByUrl(Iterable<(String, bool)> connections) {
+  final out = <String, bool>{};
+  for (final (url, connected) in connections) {
+    out[url] = (out[url] ?? false) || connected;
+  }
+  return out;
+}
+
 /// Relays used until the user edits the list. Chosen for NIP-17 gift-wrap
 /// support; none is a directory or profile aggregator, so joining doesn't
 /// announce the account anywhere it doesn't need to be.

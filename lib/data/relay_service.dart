@@ -5,10 +5,12 @@ import 'package:flutter/foundation.dart';
 import 'package:ndk/ndk.dart';
 
 import '../logic/identity.dart';
+import '../logic/nip17.dart';
 import '../logic/relays.dart';
 import '../logic/transport.dart';
 import 'db.dart';
 import 'identity_store.dart';
+import 'outbox.dart';
 
 /// The slice of a Nostr client [RelayService] needs. Abstract so the service
 /// is testable without sockets.
@@ -26,8 +28,13 @@ abstract class RelayBackend {
   /// keys). [relays] null means our own relays.
   Future<void> publishSigned(Nip01Event event, {List<String>? relays});
 
-  /// Live gift wraps p-tagged to [pubkey] since [since] (unix seconds).
-  Stream<Nip01Event> giftWraps({required String pubkey, required int since});
+  /// Live gift wraps p-tagged to [pubkey] since [since] (unix seconds), asked
+  /// from [relays] only.
+  Stream<Nip01Event> giftWraps({
+    required String pubkey,
+    required int since,
+    required List<String> relays,
+  });
 
   /// The NIP-17 inbox relays (kind 10050) [pubkey] advertises, newest list.
   Future<List<String>> inboxRelaysOf(String pubkey);
@@ -69,7 +76,7 @@ class NdkRelayBackend implements RelayBackend {
   Stream<Map<String, bool>> get connectivity => _ndk
       .connectivity
       .relayConnectivityChanges
-      .map((list) => {for (final r in list) r.url: r.isConnected});
+      .map((list) => connectedByUrl(list.map((r) => (r.url, r.isConnected))));
 
   @override
   Future<void> reconnect() => _ndk.connectivity.tryReconnect();
@@ -109,13 +116,20 @@ class NdkRelayBackend implements RelayBackend {
   }
 
   @override
-  Stream<Nip01Event> giftWraps({required String pubkey, required int since}) {
-    final account = _ndk.accounts.getLoggedAccount();
+  Stream<Nip01Event> giftWraps({
+    required String pubkey,
+    required int since,
+    required List<String> relays,
+  }) {
     final response = _ndk.requests.subscription(
       filter: Filter(kinds: const [1059], pTags: [pubkey], since: since),
-      explicitRelays: _relays,
-      // NIP-42: DM-protecting relays only hand gift wraps to their recipient.
-      authenticateAs: account == null ? null : [account],
+      explicitRelays: relays,
+      // No `authenticateAs`: it makes ndk open a second, identity-bound
+      // socket to every relay up front, which then signs any NIP-42
+      // challenge it is sent, a proof of presence no relay needs. Left out,
+      // ndk only authenticates (as the logged-in account) on a relay that
+      // answers this REQ with `auth-required`: the DM-protecting relays that
+      // hand gift wraps to their recipient alone.
     );
     final controller = StreamController<Nip01Event>();
     StreamSubscription<Nip01Event>? inner;
@@ -136,17 +150,16 @@ class NdkRelayBackend implements RelayBackend {
   Future<List<String>> inboxRelaysOf(String pubkey) async {
     final events = await _ndk.requests
         .query(
-          filter: Filter(kinds: const [10050], authors: [pubkey], limit: 1),
+          filter: Filter(
+            kinds: const [inboxListKind],
+            authors: [pubkey],
+            limit: 1,
+          ),
           explicitRelays: _relays,
           timeout: const Duration(seconds: 8),
         )
         .future;
-    if (events.isEmpty) return const [];
-    events.sort((a, b) => b.createdAt.compareTo(a.createdAt));
-    return [
-      for (final t in events.first.tags)
-        if (t.length > 1 && t[0] == 'relay') ?normalizeRelayUrl(t[1]),
-    ];
+    return inboxRelaysFrom(events, pubkey);
   }
 
   @override
@@ -195,7 +208,7 @@ class NdkWatchBackend implements WatchBackend {
   Stream<Map<String, bool>> get connectivity => _ndk
       .connectivity
       .relayConnectivityChanges
-      .map((list) => {for (final r in list) r.url: r.isConnected});
+      .map((list) => connectedByUrl(list.map((r) => (r.url, r.isConnected))));
 
   @override
   Future<void> reconnect() => _ndk.connectivity.tryReconnect();
@@ -238,30 +251,55 @@ class RelayService extends ChangeNotifier implements Transport {
     required DocStore db,
     RelayBackendFactory? backendFactory,
     WatchBackendFactory? watchFactory,
+    Outbox? outbox,
+    Future<bool> Function(Nip01Event)? verify,
     Random? random,
+    DateTime Function()? now,
     this.settleTimeout = const Duration(seconds: 10),
     this.resubscribeDebounce = const Duration(seconds: 2),
     this.downtimeTick = const Duration(minutes: 10),
+    this.selfCopyDelay = const (Duration(seconds: 5), Duration(seconds: 60)),
   }) : _identity = identity,
        _db = db,
        _factory = backendFactory ?? NdkRelayBackend.new,
        _watchFactory = watchFactory ?? NdkWatchBackend.new,
+       _outbox = outbox,
+       _verify = verify ?? Nip17.verifySigned,
+       _clock = now ?? DateTime.now,
        _random = random ?? Random() {
     _identity.addListener(_syncWithIdentity);
     _syncWithIdentity();
   }
 
   /// NIP-17 "DM relays" list: tells senders where to deliver our messages.
-  static const inboxRelaysKind = 10050;
+  static const inboxRelaysKind = inboxListKind;
 
   final IdentityStore _identity;
   final DocStore _db;
   final RelayBackendFactory _factory;
   final WatchBackendFactory _watchFactory;
   final Random _random;
+  final DateTime Function() _clock;
+
+  /// Where gift wraps for other people, and lookups about them, go: apart
+  /// from the backend's connections, which carry our inbox subscription and
+  /// so tell each relay who we are. Null (tests): through the backend.
+  final Outbox? _outbox;
+
+  /// Signature check for what the outbox fetched (the backend checks its
+  /// own).
+  final Future<bool> Function(Nip01Event) _verify;
+
+  /// Our own copy of a message waits a random time in this range before it
+  /// goes out. Sent right behind the contact's, the two would reach the
+  /// relays together, and a relay, or anyone subscribed to both inboxes,
+  /// could pair them: who talks to whom. A delay blurs that; it doesn't
+  /// remove it. Zero: no wait.
+  final (Duration, Duration) selfCopyDelay;
   final Duration settleTimeout;
 
-  /// Groups relays connecting one after another into one resubscription.
+  /// Wait before sending their REQ to relays that just connected: groups
+  /// those coming up together, and skips one that drops again at once.
   final Duration resubscribeDebounce;
 
   /// How often relay downtime is counted. Only ticks that actually fire
@@ -277,12 +315,26 @@ class RelayService extends ChangeNotifier implements Transport {
   bool _settled = false;
   bool _inboxPublished = false;
 
-  final _incoming = StreamController<Nip01Event>.broadcast();
-  StreamSubscription<Nip01Event>? _wrapsSub;
+  late final _incoming = StreamController<Nip01Event>.broadcast(
+    onListen: () => scheduleMicrotask(_flushHeld),
+  );
+
+  /// Gift wraps that arrived while nobody listened yet (the message store
+  /// reads its history from the DB first). Each relay is asked once per
+  /// connection: a wrap dropped here would not come again.
+  final _held = <Nip01Event>[];
+
+  /// Ids already passed on, most recent last: every relay holding a wrap
+  /// sends it. Bounded; the message store dedupes for good.
+  final _recentWraps = <String>{};
+  static const _recentWrapsCap = 8192;
+
+  /// The inbox subscription of each connected relay.
+  final Map<String, StreamSubscription<Nip01Event>> _wrapSubs = {};
   final Map<String, (DateTime, List<String>)> _inboxCache = {};
 
   /// Gift wraps are backdated up to 2 days, so a resubscription has to reach
-  /// that far behind the last moment we were known to be listening.
+  /// that far behind the last moment its relay was known to be listening.
   static const _backdateWindow = Duration(days: 2, hours: 1);
 
   /// Standby relays, in order of use (see [failover]).
@@ -443,9 +495,17 @@ class RelayService extends ChangeNotifier implements Transport {
     _backendPubkey = id.publicKey;
     final urls = await _loadRelayUrls();
     final downtime = await _db.getDoc('meta', 'relay_downtime');
+    final sync = await _db.getDoc('meta', 'inbox_sync');
     if (_closesPending > 0) await _closing;
     // Identity changed or was wiped while loading.
     if (_backendPubkey != id.publicKey) return;
+    _listenedAny = sync?['listeningAt'] as int?;
+    final perRelay = sync?['relays'];
+    _listenedAt = {
+      if (perRelay is Map)
+        for (final u in urls)
+          if (perRelay[u] case final int at) u: at,
+    };
     _downtime = {
       for (final u in urls)
         if (downtime?[u] case final int seconds) u: Duration(seconds: seconds),
@@ -460,81 +520,146 @@ class RelayService extends ChangeNotifier implements Transport {
     _sub = backend.connectivity.listen(_onConnectivity);
     _settleTimer = Timer(settleTimeout, _onSettled);
     notifyListeners();
-
-    await _subscribe(backend, id.publicKey);
+    // No relay is connected yet: each gets its REQ when it comes up.
   }
 
-  /// Relays the current gift-wrap subscription was opened on.
-  Set<String> _subscribedOn = {};
   Timer? _resubscribe;
 
-  /// (Re)opens the inbox subscription on the relays connected right now.
-  /// A subscription made while no relay was reachable (Tor still
-  /// bootstrapping, phone offline at launch) is never replayed to relays
-  /// that connect later — so it's recreated whenever new relays come up.
-  /// Duplicates are harmless: messages are deduped by id.
-  Future<void> _subscribe(RelayBackend backend, String pubkey) async {
-    final since = await _inboxSince();
+  /// Opens the inbox subscription on the relays connected right now that
+  /// don't have one, a REQ each. A relay that connects, or comes back, is
+  /// the only one asked again: every REQ makes its relay send two days of
+  /// gift wraps once more (their dates are randomized that far back), so
+  /// asking them all whenever one reconnects multiplied the download by the
+  /// number of relays, on every reconnection.
+  void _subscribeNew(RelayBackend backend, String pubkey) {
     if (_backend != backend) return;
-    // No need to wait for the old REQ to be closed before opening the new.
-    unawaited(_wrapsSub?.cancel());
-    _subscribedOn = {
-      for (final e in _relays.entries)
-        if (e.value) e.key,
-    };
-    if (kDebugMode) {
-      debugPrint(
-        'WHISPER_RELAY subscribe on ${_subscribedOn.length} relays, '
-        'since -${DateTime.now().millisecondsSinceEpoch ~/ 1000 - since}s',
-      );
-    }
-    _wrapsSub = backend
-        .giftWraps(pubkey: pubkey, since: since)
-        .listen(
-          (w) {
-            if (kDebugMode) debugPrint('WHISPER_RELAY wrap in');
-            _incoming.add(w);
-          },
-          onError: (Object e) {
-            if (kDebugMode) debugPrint('WHISPER_RELAY sub error $e');
-          },
+    for (final e in _relays.entries) {
+      final url = e.key;
+      if (!e.value || _wrapSubs.containsKey(url)) continue;
+      final since = _sinceFor(url);
+      if (kDebugMode) {
+        debugPrint(
+          'WHISPER_RELAY subscribe, since '
+          '-${_clock().millisecondsSinceEpoch ~/ 1000 - since}s',
         );
+      }
+      _subscribedAt[url] = _clock();
+      _wrapSubs[url] = backend
+          .giftWraps(pubkey: pubkey, since: since, relays: [url])
+          .listen(
+            _onWrap,
+            onError: (Object e) {
+              if (kDebugMode) debugPrint('WHISPER_RELAY sub error $e');
+            },
+          );
+    }
+  }
+
+  void _onWrap(Nip01Event wrap) {
+    if (!_recentWraps.add(wrap.id)) return;
+    if (_recentWraps.length > _recentWrapsCap) {
+      _recentWraps.remove(_recentWraps.first);
+    }
+    if (kDebugMode) debugPrint('WHISPER_RELAY wrap in');
+    _incoming.hasListener ? _incoming.add(wrap) : _held.add(wrap);
+  }
+
+  void _flushHeld() {
+    if (_held.isEmpty || !_incoming.hasListener) return;
+    final held = List.of(_held);
+    _held.clear();
+    held.forEach(_incoming.add);
   }
 
   void _maybeResubscribe() {
     final backend = _backend;
     final pubkey = _backendPubkey;
     if (backend == null || pubkey == null) return;
-    final connected = {
-      for (final e in _relays.entries)
-        if (e.value) e.key,
-    };
-    // Forget relays that dropped: when they come back they need the REQ again.
-    _subscribedOn = _subscribedOn.intersection(connected);
-    if (connected.difference(_subscribedOn).isEmpty) return;
-    _resubscribe?.cancel();
-    _resubscribe = Timer(resubscribeDebounce, () {
-      if (_backend == backend) unawaited(_subscribe(backend, pubkey));
-    });
+    // A relay that dropped needs a new REQ once back, with a new `since`:
+    // close the old one, or the client would replay it as it was.
+    var dropped = false;
+    for (final url in _wrapSubs.keys.toList()) {
+      if (_relays[url] == true) continue;
+      // Listening until now: where its next REQ starts from.
+      if (_caughtUp(url)) {
+        _listenedAt[url] = _clock().millisecondsSinceEpoch ~/ 1000;
+        dropped = true;
+      }
+      _subscribedAt.remove(url);
+      unawaited(_wrapSubs.remove(url)!.cancel());
+    }
+    if (dropped) unawaited(_saveListening());
+    final missing = _relays.entries.any(
+      (e) => e.value && !_wrapSubs.containsKey(e.key),
+    );
+    // One timer for the relays connecting together; never pushed back, so
+    // the first one up isn't kept waiting by the others.
+    if (!missing || (_resubscribe?.isActive ?? false)) return;
+    _resubscribe = Timer(
+      resubscribeDebounce,
+      () => _subscribeNew(backend, pubkey),
+    );
   }
 
-  /// First sync of an account (new or restored) fetches everything relays
-  /// still hold; afterwards only what could have arrived since last time.
-  Future<int> _inboxSince() async {
-    final doc = await _db.getDoc('meta', 'inbox_sync');
-    final listening = doc?['listeningAt'] as int?;
-    if (listening == null) return 0;
-    final from = DateTime.fromMillisecondsSinceEpoch(listening * 1000);
-    return from.subtract(_backdateWindow).millisecondsSinceEpoch ~/ 1000;
+  /// When each relay last had our subscription (unix seconds). Per relay: a
+  /// message is only sent to a few of them, so one that was unreachable for
+  /// days may be the only one holding it, and must be asked from when *it*
+  /// was last heard, not from when some other relay was.
+  Map<String, int> _listenedAt = {};
+
+  /// The last time any relay had it: for a relay new to the list, and for
+  /// what was saved before the times were kept per relay.
+  int? _listenedAny;
+
+  /// When the subscription of each relay was opened.
+  final Map<String, DateTime> _subscribedAt = {};
+
+  /// A subscription this young may still be receiving what its relay held:
+  /// not yet "listening", or a kill in the middle would skip the rest.
+  static const _replayGrace = Duration(minutes: 1);
+
+  bool _caughtUp(String url) {
+    final at = _subscribedAt[url];
+    return at != null && _clock().difference(at) >= _replayGrace;
   }
 
-  /// "We had a live subscription at this time": anything sent after it is
-  /// either received already or backdated no earlier than 2 days before it.
-  Future<void> _markListening() async {
-    if (_backend == null || connectedCount == 0) return;
+  /// First sync of an account (new or restored) fetches everything the relay
+  /// still holds; afterwards only what could have arrived since it was last
+  /// heard: sent after that, a gift wrap is dated no earlier than 2 days
+  /// before it.
+  int _sinceFor(String url) {
+    final at = _listenedAt[url] ?? _listenedAny;
+    return at == null ? 0 : at - _backdateWindow.inSeconds;
+  }
+
+  /// "These relays have our subscription right now."
+  void _markListening() {
+    if (_backend == null) return;
+    final now = _clock().millisecondsSinceEpoch ~/ 1000;
+    var changed = false;
+    for (final url in _wrapSubs.keys) {
+      if (_relays[url] != true || !_caughtUp(url)) continue;
+      _listenedAt[url] = now;
+      changed = true;
+    }
+    if (!changed) return;
+    _listenedAny = now;
+    unawaited(_saveListening());
+  }
+
+  /// Saves where each relay's subscription stands. Worth calling when the app
+  /// leaves the screen: without a connection coming or going there is
+  /// nothing else to trigger it, and after a kill the relays would be asked
+  /// further back than needed.
+  void checkpoint() => _markListening();
+
+  /// Never after [_stop] (the panic wipe): see there.
+  Future<void> _saveListening() async {
+    if (_backend == null) return;
     await _db.putDoc('meta', {
       'id': 'inbox_sync',
-      'listeningAt': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+      'listeningAt': ?_listenedAny,
+      'relays': {..._listenedAt},
     });
   }
 
@@ -550,27 +675,75 @@ class RelayService extends ChangeNotifier implements Transport {
         .firstWhere((t) => t.length > 1 && t[0] == 'p')
         .elementAt(1);
     if (recipient == me) {
-      await backend.publishSigned(giftWrap);
+      _sendToSelf(backend, giftWrap);
       return;
     }
     final inbox = await _inboxRelaysOf(backend, recipient);
     try {
-      // No published inbox: fall back to our relays, which most clients read.
-      await backend.publishSigned(
-        giftWrap,
-        relays: inbox.isEmpty ? null : inbox,
-      );
+      await _send(backend, giftWrap, inbox);
     } catch (_) {
       // Their relays may have died and been swapped for spares since we
       // learnt them: look again, past the cache, and retry once if it moved.
       final fresh = await _inboxRelaysOf(backend, recipient, fresh: true);
       if (_backend != backend || listEquals(fresh, inbox)) rethrow;
-      await backend.publishSigned(
-        giftWrap,
-        relays: fresh.isEmpty ? null : fresh,
-      );
+      await _send(backend, giftWrap, fresh);
     }
   }
+
+  /// To their [inbox]; none published: to our relays, which most clients
+  /// read.
+  Future<void> _send(
+    RelayBackend backend,
+    Nip01Event wrap,
+    List<String> inbox,
+  ) {
+    final outbox = _outbox;
+    if (outbox == null) {
+      return backend.publishSigned(wrap, relays: inbox.isEmpty ? null : inbox);
+    }
+    return outbox.publish(wrap, inbox.isEmpty ? _relays.keys.toList() : inbox);
+  }
+
+  final _selfCopies = <Timer>{};
+
+  /// Our own copy (what a restored account gets its sent messages back
+  /// from): best effort, later (see [selfCopyDelay]), on the inbox
+  /// connections, where a wrap addressed to us tells the relays nothing new.
+  void _sendToSelf(RelayBackend backend, Nip01Event wrap) {
+    void send() {
+      if (_backend != backend) return;
+      // A few of our relays are enough: we read them all.
+      final connected = [
+        for (final e in _relays.entries)
+          if (e.value) e.key,
+      ];
+      unawaited(
+        backend
+            .publishSigned(
+              wrap,
+              relays: connected.length > _selfCopyRelays
+                  ? (connected..shuffle(_random)).sublist(0, _selfCopyRelays)
+                  : null,
+            )
+            .catchError((Object _) {}),
+      );
+    }
+
+    final (min, max) = selfCopyDelay;
+    if (max <= Duration.zero) return send();
+    final spread = (max - min).inMilliseconds;
+    late final Timer timer;
+    timer = Timer(
+      min + Duration(milliseconds: spread <= 0 ? 0 : _random.nextInt(spread)),
+      () {
+        _selfCopies.remove(timer);
+        send();
+      },
+    );
+    _selfCopies.add(timer);
+  }
+
+  static const _selfCopyRelays = 3;
 
   /// Inbox relays learnt from a contact's QR code / invite: lets the first
   /// message reach them without looking them up on a relay (which could be
@@ -578,9 +751,63 @@ class RelayService extends ChangeNotifier implements Transport {
   void rememberInboxRelays(String pubkey, List<String> relays) {
     if (relays.isEmpty) return;
     _inboxHints[pubkey] = relays;
+    final b = _backend;
+    if (b == null) return;
+    unawaited(() async {
+      // What was saved about them comes first, or this write would drop it.
+      await _loadInbox(b, pubkey);
+      await _saveInbox(b, pubkey);
+    }());
   }
 
   final Map<String, List<String>> _inboxHints = {};
+
+  /// Per contact: their inbox list as last looked up, with its date, and
+  /// the hint from their QR code. Kept in the encrypted DB so the first
+  /// message after a launch doesn't wait for a lookup on every relay.
+  static const _inboxCollection = 'inbox_relays';
+
+  /// A saved list this recent is used as is.
+  static const _inboxFresh = Duration(hours: 1);
+
+  /// Up to this age it still answers right away, while a lookup refreshes
+  /// it for the next message: lists rarely change, and when theirs did,
+  /// [deliver] looks again as soon as the old relays refuse.
+  static const _inboxUsable = Duration(days: 7);
+
+  /// The one read of each contact's saved entry, shared by whoever asks.
+  final Map<String, Future<void>> _inboxLoads = {};
+
+  Future<void> _loadInbox(RelayBackend b, String pubkey) =>
+      _inboxLoads[pubkey] ??= () async {
+        final doc = await _db.getDoc(_inboxCollection, pubkey);
+        if (_backend != b || doc == null) return;
+        final hint = (doc['hint'] as List?)?.whereType<String>().toList();
+        if (hint != null && hint.isNotEmpty) {
+          _inboxHints.putIfAbsent(pubkey, () => hint);
+        }
+        final relays = (doc['relays'] as List?)?.whereType<String>().toList();
+        final at = doc['at'];
+        if (relays != null && at is int) {
+          _inboxCache.putIfAbsent(
+            pubkey,
+            () => (DateTime.fromMillisecondsSinceEpoch(at * 1000), relays),
+          );
+        }
+      }();
+
+  /// Never after [_stop] (the panic wipe): see there.
+  Future<void> _saveInbox(RelayBackend b, String pubkey) async {
+    if (_backend != b) return;
+    final cached = _inboxCache[pubkey];
+    final hint = _inboxHints[pubkey];
+    await _db.putDoc(_inboxCollection, {
+      'id': pubkey,
+      if (cached != null) 'relays': cached.$2,
+      if (cached != null) 'at': cached.$1.millisecondsSinceEpoch ~/ 1000,
+      'hint': ?hint,
+    });
+  }
 
   /// The contact's published inbox wins over the QR/invite hint: they may
   /// have moved to spare relays since the code was scanned. The hint still
@@ -590,12 +817,15 @@ class RelayService extends ChangeNotifier implements Transport {
     String pubkey, {
     bool fresh = false,
   }) async {
+    await _loadInbox(b, pubkey);
     final hint = _inboxHints[pubkey];
     final cached = _inboxCache[pubkey];
-    if (!fresh &&
-        cached != null &&
-        DateTime.now().difference(cached.$1) < const Duration(hours: 1)) {
-      return cached.$2.isEmpty ? (hint ?? const []) : cached.$2;
+    if (!fresh && cached != null) {
+      final age = _clock().difference(cached.$1);
+      if (age < _inboxUsable) {
+        if (age >= _inboxFresh) unawaited(_lookUpInbox(b, pubkey));
+        return cached.$2.isEmpty ? (hint ?? const []) : cached.$2;
+      }
     }
     if (!fresh && cached == null && hint != null) {
       unawaited(_lookUpInbox(b, pubkey));
@@ -605,25 +835,73 @@ class RelayService extends ChangeNotifier implements Transport {
     return found.isEmpty ? (hint ?? const []) : found;
   }
 
-  /// Null when the lookup failed (as opposed to "no list published").
-  Future<List<String>?> _lookUpInbox(RelayBackend b, String pubkey) async {
-    try {
-      final relays = await b.inboxRelaysOf(pubkey);
-      if (_backend == b) _inboxCache[pubkey] = (DateTime.now(), relays);
-      return relays;
-    } catch (_) {
-      return null;
+  /// Asking our relays for a contact's list on the inbox connections would
+  /// tell them who we are about to write to: through the outbox instead,
+  /// which then has to check what comes back itself.
+  Future<List<String>> _fetchInbox(Outbox outbox, String pubkey) async {
+    final events = await outbox.fetch({
+      'kinds': [inboxListKind],
+      'authors': [pubkey],
+      'limit': 1,
+    }, _relays.keys.toList());
+    final signed = <Nip01Event>[];
+    for (final e in events) {
+      // Cheap checks first: no signature work on what a relay made up.
+      if (e.kind != inboxListKind || e.pubKey != pubkey) continue;
+      if (await _verify(e)) signed.add(e);
     }
+    return inboxRelaysFrom(signed, pubkey);
+  }
+
+  /// Lookups under way: a burst of messages to one contact asks once.
+  final Map<String, Future<List<String>?>> _inboxLookups = {};
+
+  /// Null when the lookup failed (as opposed to "no list published").
+  Future<List<String>?> _lookUpInbox(RelayBackend b, String pubkey) {
+    Future<List<String>?> lookUp() async {
+      try {
+        final outbox = _outbox;
+        final relays = outbox == null
+            ? await b.inboxRelaysOf(pubkey)
+            : await _fetchInbox(outbox, pubkey);
+        if (_backend == b) {
+          _inboxCache[pubkey] = (_clock(), relays);
+          await _saveInbox(b, pubkey);
+        }
+        return relays;
+      } catch (_) {
+        return null;
+      } finally {
+        unawaited(_inboxLookups.remove(pubkey));
+      }
+    }
+
+    return _inboxLookups[pubkey] ??= lookUp();
   }
 
   // Never writes to the DB: _stop runs during the panic wipe, and a late
   // write would recreate a database (and a key) right after destroying them.
   void _stop() {
     _resubscribe?.cancel();
-    _subscribedOn = {};
-    _wrapsSub?.cancel();
-    _wrapsSub = null;
+    for (final sub in _wrapSubs.values) {
+      unawaited(sub.cancel());
+    }
+    _wrapSubs.clear();
+    _subscribedAt.clear();
+    _listenedAt = {};
+    _listenedAny = null;
+    _recentWraps.clear();
+    _held.clear();
+    for (final timer in _selfCopies) {
+      timer.cancel();
+    }
+    _selfCopies.clear();
+    // Lock, wipe, relay list or route change: no connection outlives it.
+    _outbox?.reset();
     _inboxCache.clear();
+    _inboxHints.clear();
+    _inboxLoads.clear();
+    _inboxLookups.clear();
     _retryTimer?.cancel();
     _settleTimer?.cancel();
     _downtimeTimer?.cancel();
@@ -661,7 +939,7 @@ class RelayService extends ChangeNotifier implements Transport {
       _attempt = 0;
       _retryTimer?.cancel();
       unawaited(_publishInboxRelays());
-      unawaited(_markListening());
+      _markListening();
     } else if (_settled) {
       _scheduleRetry();
     }
@@ -698,6 +976,29 @@ class RelayService extends ChangeNotifier implements Transport {
     if (id == null) return;
     _stop();
     await _start(id);
+  }
+
+  /// The route to the network changed (Tor switched on or off): a socket
+  /// opened before would keep the old one, and show the relays the address
+  /// Tor is there to hide, for as long as it lives. Drops every connection
+  /// and opens new ones, the locked-app watch included.
+  Future<void> reroute() async {
+    final watch = _watch;
+    final watching = _watchBackend;
+    if (watch != null && watching != null) {
+      _watchRetry?.cancel();
+      unawaited(_watchConn?.cancel());
+      _watchConn = null;
+      unawaited(_watchSub?.cancel());
+      _watchSub = null;
+      _watchConnected = {};
+      _watchSubscribedOn = {};
+      _watchBackend = null;
+      _close(watching.dispose);
+      await _startWatch(watch);
+      return;
+    }
+    await _restart();
   }
 
   /// Ticks only while some relays are up and others down: all up, nothing

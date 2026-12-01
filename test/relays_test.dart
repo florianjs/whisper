@@ -1,6 +1,7 @@
 import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:ndk/ndk.dart' show Nip01Event;
 import 'package:whisper/logic/relays.dart';
 
 void main() {
@@ -144,6 +145,99 @@ void main() {
     test('spares are distinct from the main list', () {
       expect(spareRelays.toSet().intersection(defaultRelays.toSet()), isEmpty);
       expect(spareRelays.map(normalizeRelayUrl), spareRelays);
+    });
+  });
+
+  test('connectedByUrl: a relay is up if any of its connections is', () {
+    expect(
+      connectedByUrl([
+        ('wss://a.example', true),
+        ('wss://a.example', false),
+        ('wss://b.example', false),
+        ('wss://b.example', false),
+        ('wss://c.example', false),
+        ('wss://c.example', true),
+      ]),
+      {
+        'wss://a.example': true,
+        'wss://b.example': false,
+        'wss://c.example': true,
+      },
+    );
+  });
+
+  group('inboxRelaysFrom', () {
+    final bob = 'b0' * 32;
+    final mallory = 'ee' * 32;
+
+    Nip01Event list(
+      String author,
+      List<String> relays, {
+      int at = 1000,
+      int kind = inboxListKind,
+    }) => Nip01Event(
+      pubKey: author,
+      kind: kind,
+      tags: [
+        for (final r in relays) ['relay', r],
+      ],
+      content: '',
+      createdAt: at,
+    );
+
+    test('takes the newest list the contact signed', () {
+      expect(
+        inboxRelaysFrom([
+          list(bob, ['wss://old.example'], at: 10),
+          list(bob, ['wss://new.example', 'wss://b.example/'], at: 20),
+        ], bob),
+        ['wss://new.example', 'wss://b.example'],
+      );
+    });
+
+    test('ignores a list signed by someone else, however recent', () {
+      // What a malicious relay answers to reroute messages meant for bob.
+      expect(
+        inboxRelaysFrom([
+          list(bob, ['wss://real.example'], at: 10),
+          list(mallory, ['wss://trap.example'], at: 9999999999),
+        ], bob),
+        ['wss://real.example'],
+      );
+      expect(
+        inboxRelaysFrom([
+          list(mallory, ['wss://trap.example']),
+        ], bob),
+        isEmpty,
+      );
+    });
+
+    test('ignores other kinds from the contact', () {
+      expect(
+        inboxRelaysFrom([
+          list(bob, ['wss://x.example'], kind: 10002),
+        ], bob),
+        isEmpty,
+      );
+    });
+
+    test('drops unusable urls and duplicates, and caps the list', () {
+      expect(
+        inboxRelaysFrom([
+          list(bob, [
+            'ws://clear.example',
+            'not a url',
+            'wss://a.example',
+            'wss://a.example/',
+          ]),
+        ], bob),
+        ['wss://a.example'],
+      );
+      final many = [for (var i = 0; i < 50; i++) 'wss://r$i.example'];
+      expect(
+        inboxRelaysFrom([list(bob, many)], bob),
+        many.take(maxInboxRelays),
+      );
     });
   });
 }

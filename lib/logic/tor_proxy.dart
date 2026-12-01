@@ -35,7 +35,12 @@ class ConnectProxy {
   /// main one (channel subscriptions vs. the inbox): Arti isolates streams
   /// by SOCKS credentials, so each user gets its own circuits and exits.
   static const channelsUser = 'whisper-ch';
-  static const _users = {username, channelsUser};
+
+  /// Third identity: what is sent to other people's relays (see RelayOutbox)
+  /// must not arrive from the circuits of the inbox, which the relays can
+  /// tie to our public key.
+  static const outboxUser = 'whisper-out';
+  static const _users = {username, channelsUser, outboxUser};
   final String password;
   ServerSocket? _server;
 
@@ -52,12 +57,30 @@ class ConnectProxy {
     _server!.listen((client) => unawaited(_handle(client)));
   }
 
+  /// Client and upstream sockets of the tunnels still open.
+  final _sockets = <Socket>{};
+
+  void _track(Socket socket) {
+    _sockets.add(socket);
+    socket.done
+        .catchError((Object _) {})
+        .whenComplete(() => _sockets.remove(socket));
+  }
+
+  /// Stops listening and cuts every tunnel still open. Tor is being stopped
+  /// or switched (to a disguised rung): a tunnel left alive would keep its
+  /// traffic on the old route for as long as its connection lasts.
   Future<void> stop() async {
     await _server?.close();
     _server = null;
+    for (final socket in _sockets.toList()) {
+      socket.destroy();
+    }
+    _sockets.clear();
   }
 
   Future<void> _handle(Socket client) async {
+    _track(client);
     final buffer = <int>[];
     StreamSubscription<List<int>>? clientSub;
     Socket? upstream;
@@ -112,6 +135,13 @@ class ConnectProxy {
           );
           upstream = socket;
           upstreamData = data;
+          _track(socket);
+          if (_server == null) {
+            // Stopped while this tunnel was connecting.
+            socket.destroy();
+            client.destroy();
+            return;
+          }
         } catch (_) {
           return fail(502, 'Bad Gateway');
         }

@@ -272,6 +272,20 @@ void main() {
     },
   );
 
+  test('stop cuts the tunnels still open', () async {
+    final (s, out) = await rawConnect(
+      proxy.port,
+      'CONNECT nos.lol:443 HTTP/1.1\r\n'
+      'Proxy-Authorization: Basic ${auth()}\r\n\r\n',
+    );
+    expect(await out.first, startsWith('HTTP/1.1 200'));
+    // Ends when the proxy closes its side (cleanly or with a reset).
+    final closed = out.drain<void>().catchError((Object _) {});
+    await proxy.stop();
+    await closed.timeout(const Duration(seconds: 5));
+    s.destroy();
+  });
+
   test('isolated clients stay fail-closed', () {
     expect(
       decideProxy(

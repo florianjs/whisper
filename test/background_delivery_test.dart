@@ -148,8 +148,11 @@ class FakeRelayBackend implements RelayBackend {
   @override
   Future<void> publishSigned(Nip01Event event, {List<String>? relays}) async {}
   @override
-  Stream<Nip01Event> giftWraps({required String pubkey, required int since}) =>
-      StreamController<Nip01Event>().stream;
+  Stream<Nip01Event> giftWraps({
+    required String pubkey,
+    required int since,
+    required List<String> relays,
+  }) => StreamController<Nip01Event>().stream;
   @override
   Future<List<String>> inboxRelaysOf(String pubkey) async => const [];
   @override

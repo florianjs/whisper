@@ -68,6 +68,17 @@ class ChannelRelayPool implements ChannelTransport {
     }
   }
 
+  /// The route to the network changed (Tor switched on or off): a socket
+  /// opened before would keep the old one for as long as it lives. Drops
+  /// them all and reconnects.
+  void reroute() {
+    for (final c in _conns.values) {
+      c.close();
+    }
+    _conns.clear();
+    _sync();
+  }
+
   void _sync() {
     if (_disposed) return;
     final wanted = _watched.isEmpty && _probes.isEmpty

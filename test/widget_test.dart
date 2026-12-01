@@ -62,8 +62,11 @@ class OnlineBackend implements RelayBackend {
   final wraps = StreamController<Nip01Event>.broadcast();
 
   @override
-  Stream<Nip01Event> giftWraps({required String pubkey, required int since}) =>
-      wraps.stream;
+  Stream<Nip01Event> giftWraps({
+    required String pubkey,
+    required int since,
+    required List<String> relays,
+  }) => wraps.stream;
 
   @override
   Future<List<String>> inboxRelaysOf(String pubkey) async => const [];
@@ -100,6 +103,7 @@ Future<MemoryDocStore> pumpApp(
     backendFactory: (_, urls) => OnlineBackend(urls),
     // Zero: runs during pumps instead of outliving the test.
     resubscribeDebounce: Duration.zero,
+    selfCopyDelay: (Duration.zero, Duration.zero),
   );
   addTearDown(relays.dispose);
   final messages = MessageStore(identity: store, db: db, transport: relays);
@@ -822,6 +826,44 @@ void main() {
       binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
       expect(lock.isLocked, isTrue);
+      expect(find.text('Whisper is locked'), findsOneWidget);
+    });
+
+    testWidgets('auto-lock fires in the background, without waiting for the '
+        'app to come back', (tester) async {
+      final inner = MemoryKeyVault();
+      final lock = testLockVault(inner);
+      await lock.init();
+      final store = makeStore(lock);
+      await store.restore(vector12);
+      await pumpApp(tester, store, lockVault: lock);
+      await tester.runAsync(() async {
+        await lock.enable('482913');
+        await lock.setAutoLockAfter(const Duration(minutes: 5));
+      });
+
+      final binding = tester.binding;
+      for (final state in [
+        AppLifecycleState.inactive,
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+      ]) {
+        binding.handleAppLifecycleStateChanged(state);
+      }
+      await tester.pump(const Duration(minutes: 4));
+      expect(lock.isLocked, isFalse);
+      await tester.pump(const Duration(minutes: 2));
+      expect(lock.isLocked, isTrue, reason: 'keys leave memory while hidden');
+      expect(store.hasIdentity, isFalse);
+
+      for (final state in [
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        binding.handleAppLifecycleStateChanged(state);
+      }
+      await tester.pumpAndSettle();
       expect(find.text('Whisper is locked'), findsOneWidget);
     });
 

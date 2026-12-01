@@ -7,6 +7,7 @@ import 'package:ndk/ndk.dart' show Nip01Event;
 import 'package:whisper/data/db.dart';
 import 'package:whisper/data/identity_store.dart';
 import 'package:whisper/data/key_vault.dart';
+import 'package:whisper/data/outbox.dart';
 import 'package:whisper/data/relay_service.dart';
 import 'package:whisper/logic/identity.dart';
 import 'package:whisper/logic/relays.dart';
@@ -57,12 +58,34 @@ class FakeBackend implements RelayBackend {
     }
   }
 
+  /// Relays of each REQ, in order, and those whose REQ was closed since.
+  final subscribed = <String>[];
+  final closed = <String>[];
+
+  /// `since` of each REQ, in the same order.
+  final sinces = <int>[];
+
+  /// Test hook: gift wraps as each relay sends them.
+  final wraps = <String, StreamController<Nip01Event>>{};
+
   @override
-  Stream<Nip01Event> giftWraps({required String pubkey, required int since}) {
+  Stream<Nip01Event> giftWraps({
+    required String pubkey,
+    required int since,
+    required List<String> relays,
+  }) {
     subscriptions++;
+    final url = relays.single;
+    subscribed.add(url);
+    sinces.add(since);
     // A real controller: cancelling a `Stream.empty()` subscription returns a
     // root-zone future that never resolves inside fakeAsync.
-    return StreamController<Nip01Event>().stream;
+    final c = StreamController<Nip01Event>(
+      sync: true,
+      onCancel: () => closed.add(url),
+    );
+    wraps[url] = c;
+    return c.stream;
   }
 
   @override
@@ -100,6 +123,38 @@ class FakeWatch implements WatchBackend {
   Future<void> dispose() async => disposed = true;
 
   void emit(Map<String, bool> m) => controller.add(m);
+}
+
+class FakeOutbox implements Outbox {
+  /// Relays each event was offered to.
+  final published = <List<String>>[];
+
+  /// What the relays answer a lookup with.
+  final held = <Nip01Event>[];
+  final asked = <Map<String, Object?>>[];
+  final down = <String>{};
+  int resets = 0;
+
+  @override
+  Future<void> publish(Nip01Event event, List<String> relays) async {
+    published.add(relays);
+    if (relays.every(down.contains)) {
+      throw StateError('no relay accepted the event');
+    }
+  }
+
+  @override
+  Future<List<Nip01Event>> fetch(
+    Map<String, Object?> filter,
+    List<String> relays, {
+    Duration timeout = Duration.zero,
+  }) async {
+    asked.add(filter);
+    return held;
+  }
+
+  @override
+  void reset() => resets++;
 }
 
 Nip01Event wrap(String content) =>
@@ -281,36 +336,273 @@ void main() {
     });
   });
 
-  test('subscription is recreated when relays come up after start', () {
+  test('reroute (Tor switched on or off) drops every socket and '
+      'reconnects', () {
+    fakeAsync((async) {
+      final s = makeService();
+      identity.restore(vector12);
+      async.flushMicrotasks();
+      final before = backends.single;
+      before.emit({for (final r in defaultRelays) r: true});
+      async.flushMicrotasks();
+      expect(s.connectedCount, defaultRelays.length);
+
+      s.reroute();
+      async.flushMicrotasks();
+
+      expect(before.disposed, isTrue, reason: 'old sockets must not live on');
+      expect(backends, hasLength(2));
+      expect(backends.last.disposed, isFalse);
+      expect(s.connectedCount, 0, reason: 'nothing is connected yet');
+    });
+  });
+
+  test('each relay gets its REQ when it connects, and only that one', () {
     fakeAsync((async) {
       makeService();
       identity.restore(vector12);
       async.flushMicrotasks();
       final b = backends.single;
-      expect(b.subscriptions, 1, reason: 'opened at start, no relay yet');
+      final [r0, r1, r2, ...] = defaultRelays;
+      void settle() => async
+        ..elapse(const Duration(seconds: 3))
+        ..flushMicrotasks();
+      expect(b.subscribed, isEmpty, reason: 'no relay up yet');
 
       // Tor finishes bootstrapping: relays connect one after another.
-      b.emit({defaultRelays[0]: true});
-      b.emit({defaultRelays[1]: true});
-      async
-        ..elapse(const Duration(seconds: 3))
-        ..flushMicrotasks();
-      expect(b.subscriptions, 2, reason: 'one debounced resubscription');
+      b.emit({r0: true});
+      b.emit({r1: true});
+      settle();
+      expect(b.subscribed, [r0, r1]);
 
       // Nothing new → no churn.
-      b.emit({defaultRelays[0]: true});
-      async
-        ..elapse(const Duration(seconds: 3))
-        ..flushMicrotasks();
-      expect(b.subscriptions, 2);
+      b.emit({r0: true});
+      settle();
+      expect(b.subscribed, [r0, r1]);
 
-      // A relay drops and comes back → needs the REQ again.
-      b.emit({defaultRelays[1]: false});
-      b.emit({defaultRelays[1]: true});
+      // One more connects: the others are not asked again (each REQ makes
+      // its relay send two days of gift wraps once more).
+      b.emit({r2: true});
+      settle();
+      expect(b.subscribed, [r0, r1, r2]);
+      expect(b.closed, isEmpty);
+
+      // A relay drops and comes back: its REQ is closed, it alone gets a
+      // new one.
+      b.emit({r1: false});
+      async.flushMicrotasks();
+      expect(b.closed, [r1]);
+      b.emit({r1: true});
+      settle();
+      expect(b.subscribed, [r0, r1, r2, r1]);
+    });
+  });
+
+  test('a relay back after days is asked from when it was last heard', () {
+    fakeAsync((async) {
+      var now = DateTime.utc(2026, 12, 1);
+      int unix() => now.millisecondsSinceEpoch ~/ 1000;
+      const window = 49 * 3600;
+      RelayService make() => RelayService(
+        identity: identity,
+        db: db,
+        random: Random(0),
+        now: () => now,
+        backendFactory: (id, urls) {
+          final b = FakeBackend(urls);
+          backends.add(b);
+          return b;
+        },
+      );
+      void settle() => async
+        ..elapse(const Duration(seconds: 3))
+        ..flushMicrotasks();
+      final [r0, r1, r2, ...] = defaultRelays;
+
+      var s = make();
+      identity.restore(vector12);
+      async.flushMicrotasks();
+      var b = backends.single;
+      b.emit({r0: true, r1: true});
+      settle();
+      expect(b.sinces, [0, 0], reason: 'first sync: all they hold');
+
+      // Both have been listening for a while when r1 drops.
+      now = now.add(const Duration(days: 1));
+      b.emit({r1: false});
+      async.flushMicrotasks();
+      final r1LastHeard = unix();
+
+      // Five days on, r0 never left; r1 comes back.
+      now = now.add(const Duration(days: 5));
+      b.emit({r1: true});
+      settle();
+      expect(b.subscribed, [r0, r1, r1]);
+      expect(b.sinces.last, r1LastHeard - window);
+
+      // A relay never heard before starts from the last time any was: now,
+      // since the others are listening.
+      now = now.add(const Duration(hours: 1));
+      b.emit({r2: true});
+      settle();
+      expect(b.subscribed.last, r2);
+      expect(b.sinces.last, unix() - window);
+
+      // All of it survives a restart: r0 from its own last time.
+      now = now.add(const Duration(minutes: 5));
+      b.emit({r0: true});
+      async.flushMicrotasks();
+      final r0LastHeard = unix();
+      s.dispose();
+      async.flushMicrotasks();
+      now = now.add(const Duration(days: 3));
+      s = make();
+      async.flushMicrotasks();
+      b = backends.last;
+      b.emit({r0: true});
+      settle();
+      expect(b.sinces, [r0LastHeard - window]);
+    });
+  });
+
+  test('checkpoint saves where a quiet relay stands', () {
+    fakeAsync((async) {
+      var now = DateTime.utc(2026, 12, 1);
+      RelayService make() => RelayService(
+        identity: identity,
+        db: db,
+        random: Random(0),
+        now: () => now,
+        backendFactory: (id, urls) {
+          final b = FakeBackend(urls);
+          backends.add(b);
+          return b;
+        },
+      );
+      final r0 = defaultRelays.first;
+      var s = make();
+      identity.restore(vector12);
+      async.flushMicrotasks();
+      backends.single.emit({r0: true});
       async
         ..elapse(const Duration(seconds: 3))
         ..flushMicrotasks();
-      expect(b.subscriptions, 3);
+
+      // Hours without a connection coming or going, then the app is left
+      // and killed.
+      now = now.add(const Duration(hours: 6));
+      s.checkpoint();
+      final left = now.millisecondsSinceEpoch ~/ 1000;
+      async.flushMicrotasks();
+      s.dispose();
+      async.flushMicrotasks();
+
+      now = now.add(const Duration(hours: 1));
+      s = make();
+      async.flushMicrotasks();
+      backends.last.emit({r0: true});
+      async
+        ..elapse(const Duration(seconds: 3))
+        ..flushMicrotasks();
+      expect(backends.last.sinces, [left - 49 * 3600]);
+    });
+  });
+
+  test('a subscription just opened is not yet "listening"', () {
+    fakeAsync((async) {
+      var now = DateTime.utc(2026, 12, 1);
+      final s = RelayService(
+        identity: identity,
+        db: db,
+        random: Random(0),
+        now: () => now,
+        backendFactory: (id, urls) {
+          final b = FakeBackend(urls);
+          backends.add(b);
+          return b;
+        },
+      );
+      identity.restore(vector12);
+      async.flushMicrotasks();
+      final r0 = defaultRelays.first;
+      backends.single.emit({r0: true});
+      async
+        ..elapse(const Duration(seconds: 3))
+        ..flushMicrotasks();
+
+      // Killed while the relay is still sending what it held: next time,
+      // everything again, not just the last two days.
+      now = now.add(const Duration(seconds: 20));
+      backends.single.emit({r0: false});
+      async.flushMicrotasks();
+      s.dispose();
+      async.flushMicrotasks();
+
+      RelayService(
+        identity: identity,
+        db: db,
+        random: Random(0),
+        now: () => now,
+        backendFactory: (id, urls) {
+          final b = FakeBackend(urls);
+          backends.add(b);
+          return b;
+        },
+      );
+      async.flushMicrotasks();
+      backends.last.emit({r0: true});
+      async
+        ..elapse(const Duration(seconds: 3))
+        ..flushMicrotasks();
+      expect(backends.last.sinces, [0]);
+    });
+  });
+
+  test('a gift wrap held by several relays is passed on once', () {
+    fakeAsync((async) {
+      final s = makeService();
+      final got = <String>[];
+      s.incoming.listen((w) => got.add(w.content));
+      identity.restore(vector12);
+      async.flushMicrotasks();
+      final b = backends.single;
+      final [r0, r1, ...] = defaultRelays;
+      b.emit({r0: true, r1: true});
+      async
+        ..elapse(const Duration(seconds: 3))
+        ..flushMicrotasks();
+
+      final a = wrap('a');
+      b.wraps[r0]!.add(a);
+      b.wraps[r1]!.add(a);
+      b.wraps[r1]!.add(wrap('b'));
+      async.flushMicrotasks();
+      expect(got, ['a', 'b']);
+    });
+  });
+
+  test('gift wraps arriving before anyone listens are kept for them', () {
+    fakeAsync((async) {
+      final s = makeService();
+      identity.restore(vector12);
+      async.flushMicrotasks();
+      final b = backends.single;
+      final r0 = defaultRelays.first;
+      b.emit({r0: true});
+      async
+        ..elapse(const Duration(seconds: 3))
+        ..flushMicrotasks();
+
+      // The message store is still reading its history from the DB.
+      b.wraps[r0]!.add(wrap('early'));
+      async.flushMicrotasks();
+
+      final got = <String>[];
+      s.incoming.listen((w) => got.add(w.content));
+      async.flushMicrotasks();
+      b.wraps[r0]!.add(wrap('late'));
+      async.flushMicrotasks();
+      expect(got, ['early', 'late']);
     });
   });
 
@@ -499,6 +791,96 @@ void main() {
       });
     });
 
+    test('their list is saved: no lookup to wait for after a restart', () {
+      fakeAsync((async) {
+        var s = makeService();
+        identity.restore(vector12);
+        async.flushMicrotasks();
+        backends.single.inboxes[peer] = ['wss://theirs.example'];
+        s.deliver(wrap());
+        async.flushMicrotasks();
+        s.dispose();
+        async.flushMicrotasks();
+
+        // Next launch. A lookup would now answer "no list".
+        s = makeService();
+        async.flushMicrotasks();
+        s.deliver(wrap());
+        async.flushMicrotasks();
+        expect(backends.last.signed, [
+          ['wss://theirs.example'],
+        ]);
+      });
+    });
+
+    test('a saved list past an hour answers at once, and is refreshed for '
+        'the next message', () {
+      fakeAsync((async) {
+        final then = DateTime.now().subtract(const Duration(hours: 3));
+        db.putDoc('inbox_relays', {
+          'id': peer,
+          'relays': ['wss://saved.example'],
+          'at': then.millisecondsSinceEpoch ~/ 1000,
+        });
+        final s = makeService();
+        identity.restore(vector12);
+        async.flushMicrotasks();
+        final b = backends.single;
+        b.inboxes[peer] = ['wss://moved.example'];
+
+        s.deliver(wrap());
+        async.flushMicrotasks();
+        s.deliver(wrap());
+        async.flushMicrotasks();
+        expect(b.signed, [
+          ['wss://saved.example'],
+          ['wss://moved.example'],
+        ]);
+      });
+    });
+
+    test('a saved list past a week is looked up again first', () {
+      fakeAsync((async) {
+        final then = DateTime.now().subtract(const Duration(days: 30));
+        db.putDoc('inbox_relays', {
+          'id': peer,
+          'relays': ['wss://saved.example'],
+          'at': then.millisecondsSinceEpoch ~/ 1000,
+        });
+        final s = makeService();
+        identity.restore(vector12);
+        async.flushMicrotasks();
+        final b = backends.single;
+        b.inboxes[peer] = ['wss://moved.example'];
+
+        s.deliver(wrap());
+        async.flushMicrotasks();
+        expect(b.signed, [
+          ['wss://moved.example'],
+        ]);
+      });
+    });
+
+    test('the QR hint is saved too', () {
+      fakeAsync((async) {
+        var s = makeService();
+        identity.restore(vector12);
+        async.flushMicrotasks();
+        s.rememberInboxRelays(peer, ['wss://hint.example']);
+        async.flushMicrotasks();
+        s.dispose();
+        async.flushMicrotasks();
+
+        s = makeService();
+        async.flushMicrotasks();
+        s.deliver(wrap());
+        async.flushMicrotasks();
+        expect(backends.last.signed, [
+          ['wss://hint.example'],
+        ]);
+      });
+    });
+
     test('all their relays refuse: look again past the cache, retry once', () {
       fakeAsync((async) {
         final s = makeService();
@@ -580,6 +962,28 @@ void main() {
         expect(watches.single.relays, defaultRelays);
         expect(watches.single.watched, [pubkey]);
         expect(s.relays, isEmpty, reason: 'the app sees no account online');
+      });
+    });
+
+    test('reroute while locked: the watch reconnects too', () {
+      fakeAsync((async) {
+        final s = makeWatched();
+        identity.restore(vector12);
+        async.flushMicrotasks();
+        final pubkey = identity.identity!.publicKey;
+        s.watchInbox();
+        identity.forget();
+        async.flushMicrotasks();
+        final before = watches.single;
+
+        s.reroute();
+        async.flushMicrotasks();
+
+        expect(before.disposed, isTrue);
+        expect(watches, hasLength(2));
+        expect(watches.last.watched, [pubkey]);
+        expect(s.watching, isTrue);
+        expect(backends, hasLength(1), reason: 'still locked: no account');
       });
     });
 
@@ -671,6 +1075,140 @@ void main() {
         identity.forget();
         async.flushMicrotasks();
         expect(watches, isEmpty);
+      });
+    });
+  });
+
+  group('through the outbox', () {
+    final peer = 'b' * 64;
+    late FakeOutbox outbox;
+    late Set<String> forged;
+
+    setUp(() {
+      outbox = FakeOutbox();
+      forged = {};
+    });
+
+    RelayService makeIsolated() => RelayService(
+      identity: identity,
+      db: db,
+      random: Random(0),
+      outbox: outbox,
+      verify: (e) async => !forged.contains(e.id),
+      backendFactory: (id, urls) {
+        final b = FakeBackend(urls);
+        backends.add(b);
+        return b;
+      },
+    );
+
+    Nip01Event wrapFor(String recipient) => Nip01Event(
+      pubKey: 'a' * 64,
+      kind: 1059,
+      tags: [
+        ['p', recipient],
+      ],
+      content: '',
+    );
+
+    Nip01Event list(String author, List<String> relays, {int at = 1000}) =>
+        Nip01Event(
+          pubKey: author,
+          kind: 10050,
+          tags: [
+            for (final r in relays) ['relay', r],
+          ],
+          content: '',
+          createdAt: at,
+        );
+
+    test('a gift wrap for someone else never uses the inbox connections', () {
+      fakeAsync((async) {
+        final s = makeIsolated();
+        identity.restore(vector12);
+        async.flushMicrotasks();
+        outbox.held.add(list(peer, ['wss://theirs.example']));
+
+        s.deliver(wrapFor(peer));
+        async.flushMicrotasks();
+
+        expect(outbox.published, [
+          ['wss://theirs.example'],
+        ]);
+        expect(outbox.asked.single['authors'], [peer]);
+        expect(backends.single.signed, isEmpty);
+      });
+    });
+
+    test('no list published: our relays, still through the outbox', () {
+      fakeAsync((async) {
+        final s = makeIsolated();
+        identity.restore(vector12);
+        async.flushMicrotasks();
+        s.deliver(wrapFor(peer));
+        async.flushMicrotasks();
+        expect(outbox.published, [defaultRelays]);
+        expect(backends.single.signed, isEmpty);
+      });
+    });
+
+    test('a list not signed by the contact is ignored', () {
+      fakeAsync((async) {
+        final s = makeIsolated();
+        identity.restore(vector12);
+        async.flushMicrotasks();
+        final fake = list(peer, ['wss://forged.example'], at: 3000);
+        forged.add(fake.id);
+        outbox.held.addAll([
+          list('e' * 64, ['wss://trap.example'], at: 2000),
+          fake,
+          list(peer, ['wss://theirs.example']),
+        ]);
+
+        s.deliver(wrapFor(peer));
+        async.flushMicrotasks();
+        expect(outbox.published, [
+          ['wss://theirs.example'],
+        ]);
+      });
+    });
+
+    test('our own copy: later, to a few of our relays, on the inbox '
+        'connections', () {
+      fakeAsync((async) {
+        final s = makeIsolated();
+        identity.restore(vector12);
+        async.flushMicrotasks();
+        final b = backends.single;
+        b.emit({for (final r in defaultRelays) r: true});
+        async.flushMicrotasks();
+
+        s.deliver(wrapFor(identity.identity!.publicKey));
+        async.flushMicrotasks();
+        expect(b.signed, isEmpty, reason: 'not right behind the peer copy');
+
+        async.elapse(const Duration(seconds: 61));
+        expect(outbox.published, isEmpty);
+        expect(b.signed.single, hasLength(3));
+        expect(defaultRelays, containsAll(b.signed.single!));
+      });
+    });
+
+    test('a copy still waiting is dropped with the account', () {
+      fakeAsync((async) {
+        final s = makeIsolated();
+        identity.restore(vector12);
+        async.flushMicrotasks();
+        final b = backends.single;
+        s.deliver(wrapFor(identity.identity!.publicKey));
+        async.flushMicrotasks();
+
+        identity.wipe();
+        async
+          ..flushMicrotasks()
+          ..elapse(const Duration(minutes: 2));
+        expect(b.signed, isEmpty);
+        expect(outbox.resets, greaterThan(0), reason: 'its sockets go too');
       });
     });
   });
