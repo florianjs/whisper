@@ -643,7 +643,11 @@ class GroupStore extends ChangeNotifier {
     );
     await _put(message, me);
     if (header != null && !fromMe) {
-      final bytes = _messages.expectFile(rumor.pubKey, header);
+      final bytes = _messages.expectFile(
+        rumor.pubKey,
+        header,
+        trusted: entry.status == GroupStatus.active,
+      );
       if (bytes != null) await _imageComplete(message, bytes, me);
     }
     if (!fromMe && _me == me && entry.status == GroupStatus.active) {

@@ -1,5 +1,3 @@
-import 'dart:typed_data';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ndk/ndk.dart' show Nip01Event;
 import 'package:whisper/data/group_store.dart';
@@ -9,6 +7,7 @@ import 'package:whisper/logic/nip17.dart';
 import 'package:whisper/models/message.dart';
 
 import 'package:whisper/logic/pin.dart';
+import 'support/fake_jpeg.dart';
 import 'support/fake_network.dart';
 
 class Member {
@@ -305,9 +304,7 @@ void main() {
     });
 
     test('a photo reaches every member, intact', () async {
-      final bytes = Uint8List.fromList(
-        List.generate(30000, (i) => i * 7 % 256),
-      );
+      final bytes = fakeJpeg(30000, width: 40, height: 30);
       await bob.groups.sendImage(id, (bytes: bytes, width: 40, height: 30));
       final sent = bob.groups.messagesIn(id).single;
       expect(sent.status, MessageStatus.sent);
@@ -328,7 +325,7 @@ void main() {
     });
 
     test('offline photo fails, then retry sends the same message', () async {
-      final bytes = Uint8List.fromList(List.filled(5000, 3));
+      final bytes = fakeJpeg(5000, width: 1, height: 1);
       net.down = true;
       await alice.groups.sendImage(id, (bytes: bytes, width: 1, height: 1));
       final m = alice.groups.messagesIn(id).single;
@@ -346,7 +343,7 @@ void main() {
       await until(() => dave.groups.group(other) != null);
       expect(dave.groups.group(other)!.status, GroupStatus.pending);
       await bob.groups.sendImage(other, (
-        bytes: Uint8List.fromList(List.filled(100, 1)),
+        bytes: fakeJpeg(100, width: 1, height: 1),
         width: 1,
         height: 1,
       ));

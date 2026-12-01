@@ -164,6 +164,11 @@ class Reassembler {
   Reassembler({DateTime Function()? now}) : _now = now ?? DateTime.now;
 
   static const maxPendingFiles = 16;
+
+  /// Of which, files from people I haven't accepted. Anyone who knows my
+  /// public key can send chunks: without a share of their own, a stranger
+  /// could push my contacts' photos out as fast as they come in.
+  static const maxStrangerFiles = 6;
   static const maxAge = Duration(minutes: 15);
 
   final DateTime Function() _now;
@@ -178,29 +183,46 @@ class Reassembler {
   }
 
   /// Returns the verified image bytes once [header] + all chunks are in.
-  Uint8List? addHeader(String sender, ImageHeader header) {
-    final p = _slot(sender, header.fileId);
-    if (p == null) return null;
+  /// [trusted]: from someone I accepted (see [maxStrangerFiles]).
+  Uint8List? addHeader(
+    String sender,
+    ImageHeader header, {
+    bool trusted = true,
+  }) {
+    final p = _slot(sender, header.fileId, trusted);
     p.header ??= header;
     return _tryComplete(sender, header.fileId, p);
   }
 
-  Uint8List? addChunk(String sender, ImageChunk chunk) {
-    final p = _slot(sender, chunk.fileId);
-    if (p == null || chunk.index >= ImageTransfer.maxChunks) return null;
+  Uint8List? addChunk(String sender, ImageChunk chunk, {bool trusted = true}) {
+    if (chunk.index >= ImageTransfer.maxChunks) return null;
+    final p = _slot(sender, chunk.fileId, trusted);
     p.chunks[chunk.index] = chunk.data;
     return _tryComplete(sender, chunk.fileId, p);
   }
 
-  _Pending? _slot(String sender, String fileId) {
+  _Pending _slot(String sender, String fileId, bool trusted) {
     _expire();
     final key = '$sender/$fileId';
     final existing = _pending[key];
-    if (existing != null) return existing;
-    if (_pending.length >= maxPendingFiles) {
-      _pending.remove(_pending.keys.first);
+    if (existing != null) {
+      // A group photo's chunks may come before the header that vouches
+      // for them.
+      if (trusted) existing.trusted = true;
+      return existing;
     }
-    return _pending[key] = _Pending(_now());
+    // Oldest first: the map keeps insertion order.
+    final strangers = [
+      for (final e in _pending.entries)
+        if (!e.value.trusted) e.key,
+    ];
+    if (!trusted && strangers.length >= maxStrangerFiles) {
+      _pending.remove(strangers.first);
+    } else if (_pending.length >= maxPendingFiles) {
+      // A stranger's file goes before a contact's.
+      _pending.remove(strangers.firstOrNull ?? _pending.keys.first);
+    }
+    return _pending[key] = _Pending(_now(), trusted);
   }
 
   Uint8List? _tryComplete(String sender, String fileId, _Pending p) {
@@ -218,6 +240,10 @@ class Reassembler {
     if (bytes.length != h.size || ImageTransfer.sha256Hex(bytes) != h.sha256) {
       return null; // Corrupted or forged: drop.
     }
+    // The hash only says the sender sent what they meant to. What goes to
+    // the image decoder must also be a JPEG of the announced (and so
+    // bounded) dimensions: nothing else, and no decompression bomb.
+    if (jpegSize(bytes) != (h.width, h.height)) return null;
     return bytes;
   }
 
@@ -230,8 +256,9 @@ class Reassembler {
 }
 
 class _Pending {
-  _Pending(this.createdAt);
+  _Pending(this.createdAt, this.trusted);
   final DateTime createdAt;
+  bool trusted;
   ImageHeader? header;
   final Map<int, Uint8List> chunks = {};
 }

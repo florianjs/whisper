@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:provider/provider.dart';
 import '../data/message_store.dart';
+import '../data/temp_files.dart';
 import '../l10n/app_localizations.dart';
 import '../logic/secure_platform.dart';
 import '../models/message.dart';
@@ -67,6 +68,10 @@ Future<void> pickAndSendImage(
   } catch (_) {
     messenger.showSnackBar(SnackBar(content: Text(l.photoError)));
     return;
+  } finally {
+    // The picker's copy still has its GPS position and device details: only
+    // the anonymized bytes, in memory, go on from here.
+    await TempFiles.purgePickedPhotos();
   }
   if (!context.mounted) return;
   final ok = await showAppSheet<bool>(

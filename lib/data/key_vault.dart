@@ -27,6 +27,10 @@ class SecureKeyVault implements KeyVault {
     iOptions: IOSOptions(
       accessibility: KeychainAccessibility.first_unlock_this_device,
     ),
+    // The plugin's default deletes an entry it fails to decrypt and answers
+    // "absent": one Keystore hiccup would erase the account key. A failure
+    // must surface as an error (see [read]) and leave everything in place.
+    aOptions: AndroidOptions(resetOnError: false),
   );
 
   @override

@@ -152,13 +152,48 @@ void main() {
     expect((await locked.unlock(pin)).outcome, UnlockOutcome.ok);
   });
 
+  test('an unlock costs the same with or without a duress PIN', () async {
+    var derivations = 0;
+    LockableVault counting() => LockableVault(
+      inner,
+      derive: (p, params) async {
+        derivations++;
+        return deriveKek((p, params));
+      },
+      newParams: () => KdfParams.fresh(memoryKiB: 64, iterations: 1),
+      now: () => now,
+    );
+
+    Future<int> costOfUnlock(String attempt) async {
+      final v = counting();
+      await v.init();
+      derivations = 0;
+      await v.unlock(attempt);
+      return derivations;
+    }
+
+    await enabled();
+    final without = [await costOfUnlock('000111'), await costOfUnlock(pin)];
+    final v = counting();
+    await v.init();
+    await v.unlock(pin);
+    await v.setDuressPin('739104');
+    final withOne = [await costOfUnlock('000111'), await costOfUnlock(pin)];
+
+    // How long it takes must not say whether a duress PIN is set.
+    expect(without, [2, 2]);
+    expect(withOne, [2, 2]);
+  });
+
   test('deleteAll (panic / duress) erases every trace', () async {
     final v = await enabled();
     await v.setDuressPin('739104');
     await v.setBiometrics(true);
+    await v.setAutoLockAfter(const Duration(minutes: 5));
     final locked = await restart();
     await locked.deleteAll();
     expect(inner.values, isEmpty);
+    expect(locked.autoLockAfter, Duration.zero);
     expect(bio.slot, isNull);
     expect(locked.isEnabled, isFalse);
   });

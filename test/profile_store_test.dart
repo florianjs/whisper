@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:whisper/data/db.dart';
 import 'package:whisper/data/key_vault.dart';
@@ -9,6 +10,7 @@ import 'package:whisper/data/identity_store.dart';
 import 'package:whisper/data/profile_store.dart';
 import 'package:whisper/logic/photo.dart';
 
+import 'support/fake_jpeg.dart';
 import 'support/fake_network.dart';
 
 /// Delays reads, like a real encrypted DB on a phone.
@@ -66,8 +68,7 @@ Future<P> makeProfilePeer(
   return P(peer, profile);
 }
 
-Uint8List photo(int seed) =>
-    Uint8List.fromList(List.generate(300, (i) => (i * seed) % 256));
+Uint8List photo(int seed) => fakeJpeg(300, width: 256, height: 256, seed: seed);
 
 int cardsOnNetwork(FakeNetwork net) => net.stored.length;
 
@@ -150,7 +151,7 @@ void main() {
     await until(() => bob.profile.photoOf(alice.pubkey) != null);
 
     await alice.profile.setPhoto(photo(9));
-    await until(() => bob.profile.photoOf(alice.pubkey)?[1] == photo(9)[1]);
+    await until(() => listEquals(bob.profile.photoOf(alice.pubkey), photo(9)));
     expect(bob.profile.photoOf(alice.pubkey), photo(9));
 
     await alice.profile.removePhoto();
@@ -162,7 +163,7 @@ void main() {
     await alice.profile.setPhoto(photo(3));
     await until(() => bob.profile.photoOf(alice.pubkey) != null);
     await alice.profile.setPhoto(photo(9));
-    await until(() => bob.profile.photoOf(alice.pubkey)?[1] == photo(9)[1]);
+    await until(() => listEquals(bob.profile.photoOf(alice.pubkey), photo(9)));
 
     bob.peer.transport.replay(); // v1 arrives again
     await quiet();
@@ -217,7 +218,9 @@ void main() {
 
   test('max-size photo passes through a real wrap', () async {
     final (alice, bob) = await friends(net);
-    await alice.profile.setPhoto(Uint8List(maxPhotoBytes));
+    await alice.profile.setPhoto(
+      fakeJpeg(maxPhotoBytes, width: 256, height: 256),
+    );
     await until(() => bob.profile.photoOf(alice.pubkey) != null);
     expect(bob.profile.photoOf(alice.pubkey)!.length, maxPhotoBytes);
   });
@@ -280,7 +283,7 @@ void main() {
     final first = alice.profile.setPhoto(photo(3));
     await alice.profile.setPhoto(photo(9));
     await first;
-    await until(() => bob.profile.photoOf(alice.pubkey)?[1] == photo(9)[1]);
+    await until(() => listEquals(bob.profile.photoOf(alice.pubkey), photo(9)));
     expect(bob.profile.photoOf(alice.pubkey), photo(9));
   });
 

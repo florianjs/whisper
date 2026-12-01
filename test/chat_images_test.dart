@@ -1,21 +1,16 @@
-import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:whisper/logic/image_transfer.dart';
 import 'package:whisper/models/message.dart';
 
+import 'support/fake_jpeg.dart';
 import 'support/fake_network.dart';
 
 /// Already "anonymized" payload: these tests are about transport & storage;
 /// anonymization is covered in image_transfer_test / photo_test.
 ({Uint8List bytes, int width, int height}) prepared(int size, [int seed = 1]) {
-  final r = Random(seed);
-  return (
-    bytes: Uint8List.fromList(List.generate(size, (_) => r.nextInt(256))),
-    width: 800,
-    height: 600,
-  );
+  return (bytes: fakeJpeg(size, seed: seed), width: 800, height: 600);
 }
 
 Message? imageMessage(Peer p, String peer) =>

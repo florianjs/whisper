@@ -1,10 +1,11 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ndk/ndk.dart' show Nip01Event;
 import 'package:whisper/logic/nickname.dart';
 import 'package:whisper/logic/photo.dart';
+
+import 'support/fake_jpeg.dart';
 
 String ch(int code) => String.fromCharCode(code);
 
@@ -49,16 +50,13 @@ void main() {
     );
 
     test('round-trips', () {
-      final card = ProfileCard(
-        version: 3,
-        image: Uint8List.fromList([1, 2]),
-        name: 'Léa',
-      );
+      final photo = fakeJpeg(64, width: 8, height: 8);
+      final card = ProfileCard(version: 3, image: photo, name: 'Léa');
       final back = ProfileCard.fromRumor(
         card.toRumor(sender: 'a' * 64, recipient: 'b' * 64),
       )!;
       expect(back.name, 'Léa');
-      expect(back.image, [1, 2]);
+      expect(back.image, photo);
     });
 
     test('older cards without a name still read', () {

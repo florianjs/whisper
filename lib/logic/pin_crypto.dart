@@ -6,8 +6,11 @@ import 'package:cryptography/cryptography.dart';
 import 'package:hashlib/hashlib.dart' show Argon2, Argon2Type;
 
 /// Argon2id cost. OWASP minimum is m=19 MiB, t=2, p=1; each guess costs an
-/// attacker that much memory and time, which is what makes a 6-digit PIN
-/// survive an offline dump of the vault.
+/// attacker that much memory and time. That slows an offline attack on a
+/// dump of the vault, it doesn't stop one: a 6-digit PIN is a million
+/// guesses, hours of computation at this cost. What a short PIN really
+/// relies on is the vault not being dumped (Keystore, device encryption);
+/// against extraction, only a longer PIN helps (up to 12 digits).
 class KdfParams {
   const KdfParams({
     required this.salt,

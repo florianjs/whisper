@@ -72,6 +72,53 @@ const maxChatImageBytes = 250 * 1024;
   throw const PhotoTooLargeException();
 }
 
+/// Width and height of a JPEG, read from its frame header without decoding
+/// anything. Null if [bytes] is not a well-formed JPEG up to that header.
+///
+/// For images that come from the network: the app only ever sends baseline
+/// JPEGs, so anything else is refused before it reaches the platform's image
+/// decoders (a much larger attack surface: PNG, WebP, GIF…), and the
+/// dimensions a decoder will allocate for are known, not just claimed.
+/// Stricter than decoders on purpose: junk between segments is refused.
+(int, int)? jpegSize(Uint8List bytes) {
+  if (bytes.length < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) return null;
+  var i = 2;
+  while (i + 1 < bytes.length) {
+    if (bytes[i] != 0xFF) return null;
+    final marker = bytes[i + 1];
+    if (marker == 0xFF) {
+      i++; // Fill byte before a marker.
+      continue;
+    }
+    i += 2;
+    // Markers without a payload.
+    if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) continue;
+    // End of image, or pixel data, before any frame header.
+    if (marker == 0xD9 || marker == 0xDA) return null;
+    if (i + 1 >= bytes.length) return null;
+    final length = bytes[i] << 8 | bytes[i + 1];
+    if (length < 2 || i + length > bytes.length) return null;
+    // SOF0…SOF15, minus the three that aren't frame headers (DHT, JPG, DAC).
+    final frame =
+        marker >= 0xC0 &&
+        marker <= 0xCF &&
+        marker != 0xC4 &&
+        marker != 0xC8 &&
+        marker != 0xCC;
+    if (frame) {
+      if (length < 8) return null;
+      final height = bytes[i + 3] << 8 | bytes[i + 4];
+      final width = bytes[i + 5] << 8 | bytes[i + 6];
+      return width == 0 || height == 0 ? null : (width, height);
+    }
+    i += length;
+  }
+  return null;
+}
+
+/// Largest side accepted for a contact's profile photo (ours are 256).
+const maxProfilePhotoSide = 1024;
+
 /// Decoders throw RangeError & co. on garbage; normalize to FormatException.
 img.Image _decode(Uint8List input) {
   img.Image? decoded;
@@ -141,6 +188,13 @@ class ProfileCard {
       if (b64 is String) {
         image = base64Decode(b64);
         if (image.length > maxPhotoBytes) return null;
+        // It goes to the platform's image decoder: a JPEG, of a sane size.
+        final size = jpegSize(image);
+        if (size == null ||
+            size.$1 > maxProfilePhotoSide ||
+            size.$2 > maxProfilePhotoSide) {
+          return null;
+        }
       } else if (b64 != null) {
         return null;
       }

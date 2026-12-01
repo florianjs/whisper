@@ -16,6 +16,7 @@ import '../data/message_store.dart';
 import '../data/profile_store.dart';
 import '../data/relay_service.dart';
 import '../data/settings_store.dart';
+import '../data/temp_files.dart';
 import '../data/update_service.dart';
 import '../l10n/app_localizations.dart';
 import '../logic/identity.dart';
@@ -765,6 +766,9 @@ class _ProfileCard extends StatelessWidget {
       await profile.setPhoto(await file.readAsBytes());
     } catch (_) {
       messenger.showSnackBar(SnackBar(content: Text(l.photoError)));
+    } finally {
+      // The picker's copy still has its GPS position and device details.
+      await TempFiles.purgePickedPhotos();
     }
   }
 

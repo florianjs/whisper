@@ -369,7 +369,11 @@ class MessageStore extends ChangeNotifier {
     await _put(message, me);
     if (!fromMe && _me == me) _arrivals.add(message);
     if (header != null && !fromMe) {
-      final bytes = _reassembler.addHeader(peer, header);
+      final bytes = _reassembler.addHeader(
+        peer,
+        header,
+        trusted: isAccepted(peer),
+      );
       if (bytes != null) await _imageComplete(message, bytes, me);
     }
   }
@@ -377,7 +381,7 @@ class MessageStore extends ChangeNotifier {
   Future<void> _onChunk(String peer, Nip01Event rumor, Identity me) async {
     final chunk = ImageChunk.fromRumor(rumor);
     if (chunk == null) return;
-    final bytes = _reassembler.addChunk(peer, chunk);
+    final bytes = _reassembler.addChunk(peer, chunk, trusted: isAccepted(peer));
     notifyListeners(); // progress
     if (bytes == null) return;
     final message = _byId.values
@@ -392,8 +396,12 @@ class MessageStore extends ChangeNotifier {
 
   /// A group photo's header: chunks from [sender] are reassembled here, like
   /// for 1:1 photos. Returns the bytes if they were all in already.
-  Uint8List? expectFile(String sender, ImageHeader header) =>
-      _reassembler.addHeader(sender, header);
+  /// [trusted]: the group is one I'm in, not a pending invitation.
+  Uint8List? expectFile(
+    String sender,
+    ImageHeader header, {
+    required bool trusted,
+  }) => _reassembler.addHeader(sender, header, trusted: trusted);
 
   /// Stores a group photo (encrypted DB), once its group says it may.
   Future<void> storeFile(String fileId, Uint8List bytes) async {

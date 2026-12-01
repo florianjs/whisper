@@ -137,7 +137,14 @@ class LockableVault extends ChangeNotifier implements KeyVault {
 
   /// Panic: every secret and every lock artefact, biometric slot included.
   Future<void> deleteAll() async {
-    for (final key in [...protectedKeys, _lockKey, _attemptsKey, _duressKey]) {
+    for (final key in [
+      ...protectedKeys,
+      _lockKey,
+      _attemptsKey,
+      _duressKey,
+      // Not a secret, but a trace that an app lock was once set up here.
+      _timeoutKey,
+    ]) {
       await _inner.delete(key);
     }
     try {
@@ -146,6 +153,7 @@ class LockableVault extends ChangeNotifier implements KeyVault {
     _enabled = false;
     _bio = false;
     _hasDuress = false;
+    _autoLock = Duration.zero;
     _params = null;
     _sealed = null;
     _kek = null;
@@ -357,9 +365,18 @@ class LockableVault extends ChangeNotifier implements KeyVault {
     );
   }
 
+  /// Stand-in parameters for the duress check when no duress PIN exists.
+  KdfParams? _decoy;
+
   Future<bool> _matchesDuress(String pin) async {
     final raw = await _inner.read(_duressKey);
-    if (raw == null) return false;
+    if (raw == null) {
+      // Same work as a real check: an unlock that takes one derivation
+      // instead of two would tell whoever holds the phone that no duress
+      // PIN is set, or that one is.
+      await _derive(pin, _decoy ??= _newParams());
+      return false;
+    }
     final json = jsonDecode(raw) as Map<String, dynamic>;
     final params = KdfParams.fromJson(json['kdf'] as Map<String, dynamic>);
     return _hash(await _derive(pin, params)) == json['v'];

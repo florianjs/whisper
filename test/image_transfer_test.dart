@@ -10,6 +10,7 @@ import 'package:whisper/logic/nip17.dart';
 import 'package:whisper/logic/photo.dart';
 
 import 'photo_test.dart' show gpsTaggedPhoto;
+import 'support/fake_jpeg.dart';
 
 Uint8List randomBytes(int n, [int seed = 1]) {
   final r = Random(seed);
@@ -49,7 +50,7 @@ void main() {
 
   group('Reassembler', () {
     test('header first, then chunks in any order', () {
-      final bytes = randomBytes(40000);
+      final bytes = fakeJpeg(40000);
       final id = ImageTransfer.newFileId(Random(1));
       final chunks = ImageTransfer.split(bytes);
       expect(chunks, hasLength(4));
@@ -64,7 +65,7 @@ void main() {
     });
 
     test('chunks before the header', () {
-      final bytes = randomBytes(30000);
+      final bytes = fakeJpeg(30000);
       final id = ImageTransfer.newFileId(Random(2));
       final r = Reassembler();
       final chunks = ImageTransfer.split(bytes);
@@ -75,7 +76,7 @@ void main() {
     });
 
     test('tampered chunk fails the hash and is dropped', () {
-      final bytes = randomBytes(30000);
+      final bytes = fakeJpeg(30000);
       final id = ImageTransfer.newFileId(Random(3));
       final r = Reassembler()..addHeader(sender, headerFor(bytes, id));
       final chunks = ImageTransfer.split(bytes);
@@ -87,13 +88,92 @@ void main() {
     });
 
     test('another sender cannot complete or poison my file', () {
-      final bytes = randomBytes(20000);
+      final bytes = fakeJpeg(20000);
       final id = ImageTransfer.newFileId(Random(4));
       final r = Reassembler()..addHeader(sender, headerFor(bytes, id));
       final chunks = ImageTransfer.split(bytes);
       r.addChunk('mallory', ImageChunk(id, 0, randomBytes(chunks[0].length)));
       r.addChunk(sender, ImageChunk(id, 0, chunks[0]));
       expect(r.addChunk(sender, ImageChunk(id, 1, chunks[1])), bytes);
+    });
+
+    test('only a JPEG of the announced dimensions comes out', () {
+      Uint8List? assemble(
+        Uint8List bytes, {
+        int width = 800,
+        int height = 600,
+      }) {
+        final id = ImageTransfer.newFileId(Random(5));
+        final r = Reassembler()
+          ..addHeader(
+            sender,
+            ImageHeader(
+              fileId: id,
+              sha256: ImageTransfer.sha256Hex(bytes),
+              size: bytes.length,
+              chunks: ImageTransfer.split(bytes).length,
+              width: width,
+              height: height,
+            ),
+          );
+        Uint8List? out;
+        final chunks = ImageTransfer.split(bytes);
+        for (var i = 0; i < chunks.length; i++) {
+          out = r.addChunk(sender, ImageChunk(id, i, chunks[i]));
+        }
+        return out;
+      }
+
+      final real = img.encodeJpg(img.Image(width: 320, height: 240));
+      expect(assemble(real, width: 320, height: 240), real);
+      // Right hash, wrong content: another format, noise, or a frame far
+      // larger than the header admits to (a decompression bomb).
+      expect(
+        assemble(img.encodePng(img.Image(width: 800, height: 600))),
+        isNull,
+      );
+      expect(assemble(randomBytes(20000)), isNull);
+      expect(assemble(fakeJpeg(20000, width: 60000, height: 60000)), isNull);
+      expect(assemble(real), isNull, reason: '320x240 announced as 800x600');
+    });
+
+    test('strangers cannot push my contacts\' files out', () {
+      final r = Reassembler();
+      final bytes = fakeJpeg(20000);
+      final id = ImageTransfer.newFileId(Random(99));
+      r.addHeader(sender, headerFor(bytes, id));
+
+      // Anyone who knows my key can send chunks, under as many keys as
+      // they like.
+      for (var i = 0; i < 200; i++) {
+        r.addChunk(
+          'stranger$i',
+          ImageChunk(ImageTransfer.newFileId(Random(i)), 0, randomBytes(10)),
+          trusted: false,
+        );
+      }
+      expect(r.progress(sender, id), (0, 2), reason: 'still expected');
+      final chunks = ImageTransfer.split(bytes);
+      r.addChunk(sender, ImageChunk(id, 0, chunks[0]));
+      expect(r.addChunk(sender, ImageChunk(id, 1, chunks[1])), bytes);
+    });
+
+    test('a stranger\'s file becomes trusted with its group header', () {
+      final r = Reassembler();
+      final bytes = fakeJpeg(20000);
+      final id = ImageTransfer.newFileId(Random(98));
+      final chunks = ImageTransfer.split(bytes);
+      // Chunks first, from a group member who isn't a contact.
+      r.addChunk('member', ImageChunk(id, 0, chunks[0]), trusted: false);
+      r.addHeader('member', headerFor(bytes, id));
+      for (var i = 0; i < Reassembler.maxStrangerFiles + 3; i++) {
+        r.addChunk(
+          'stranger$i',
+          ImageChunk(ImageTransfer.newFileId(Random(i)), 0, randomBytes(10)),
+          trusted: false,
+        );
+      }
+      expect(r.addChunk('member', ImageChunk(id, 1, chunks[1])), bytes);
     });
 
     test('pending files are capped and expire', () {
@@ -105,7 +185,7 @@ void main() {
           ImageChunk(ImageTransfer.newFileId(Random(i)), 0, randomBytes(10)),
         );
       }
-      final bytes = randomBytes(20000);
+      final bytes = fakeJpeg(20000);
       final id = ImageTransfer.newFileId(Random(99));
       r.addHeader(sender, headerFor(bytes, id));
       expect(r.progress(sender, id), (0, 2));
@@ -120,7 +200,7 @@ void main() {
 
   group('ImageHeader validation', () {
     ImageHeader? parse(Map<String, Object> patch) => ImageHeader.fromJson({
-      ...headerFor(randomBytes(30000), 'ab' * 16).toJson(),
+      ...headerFor(fakeJpeg(30000), 'ab' * 16).toJson(),
       ...patch,
     });
 

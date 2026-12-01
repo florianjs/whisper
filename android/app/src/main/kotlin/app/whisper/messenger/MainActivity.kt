@@ -15,6 +15,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.FlutterEngineCache
 import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.plugin.common.MethodChannel
+import java.io.ByteArrayOutputStream
 
 // FragmentActivity: required by androidx BiometricPrompt.
 class MainActivity : FlutterFragmentActivity() {
@@ -59,9 +60,19 @@ class MainActivity : FlutterFragmentActivity() {
                 contentResolver.openOutputStream(uri, "wt")!!.use { it.write(bytes) }
                 result.success(true)
             } else {
-                // Backups are a few MB at most; refuse absurd files.
+                // Backups are a few MB at most; refuse absurd files, and stop
+                // reading as soon as one is: the limit must hold before the
+                // whole file sits in memory.
                 val bytes = contentResolver.openInputStream(uri)!!.use { input ->
-                    input.readBytes().also { if (it.size > 512 * 1024 * 1024) error("too large") }
+                    val out = ByteArrayOutputStream()
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        if (out.size() + n > MAX_OPEN_BYTES) error("too large")
+                        out.write(buffer, 0, n)
+                    }
+                    out.toByteArray()
                 }
                 result.success(bytes)
             }
@@ -89,6 +100,9 @@ class MainActivity : FlutterFragmentActivity() {
         private const val ENGINE_ID = "whisper"
         private const val SAVE_REQUEST = 41
         private const val OPEN_REQUEST = 42
+
+        /** Largest file the "open" picker hands to Dart (a history backup). */
+        private const val MAX_OPEN_BYTES = 512 * 1024 * 1024
 
         /** Last FLAG_SECURE state requested by Dart, for the process. */
         @Volatile

@@ -9,6 +9,8 @@ import 'package:whisper/logic/identity.dart';
 import 'package:whisper/logic/nip17.dart';
 import 'package:whisper/logic/photo.dart';
 
+import 'support/fake_jpeg.dart';
+
 /// A noisy 1200×900 photo-like JPEG with GPS coordinates and a camera model
 /// in its EXIF, rotated 90° via the orientation tag.
 Uint8List gpsTaggedPhoto() {
@@ -68,9 +70,46 @@ void main() {
     );
   });
 
+  group('jpegSize', () {
+    test('reads the dimensions of real JPEGs', () {
+      final jpg = img.encodeJpg(img.Image(width: 300, height: 200));
+      expect(jpegSize(jpg), (300, 200));
+      final (side, other) = jpegSize(processProfilePhoto(gpsTaggedPhoto()))!;
+      expect(side, other, reason: 'profile photos are square');
+      expect(side, lessThanOrEqualTo(256));
+      // With EXIF in front of the frame header, as cameras write them.
+      final (w, h) = jpegSize(gpsTaggedPhoto())!;
+      expect(w * h, greaterThan(0));
+    });
+
+    test('anything else is not a JPEG', () {
+      final jpg = img.encodeJpg(img.Image(width: 300, height: 200));
+      expect(jpegSize(Uint8List(0)), isNull);
+      expect(jpegSize(img.encodePng(img.Image(width: 8, height: 8))), isNull);
+      expect(jpegSize(Uint8List.fromList(utf8.encode('hello world'))), isNull);
+      // Cut before the frame header, or with a segment running past the end.
+      expect(jpegSize(Uint8List.sublistView(jpg, 0, 12)), isNull);
+      expect(jpegSize(Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xD9])), isNull);
+      expect(
+        jpegSize(Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xFF, 0])),
+        isNull,
+      );
+      // Zero-sized frame.
+      expect(jpegSize(fakeJpeg(64, width: 0, height: 10)), isNull);
+    });
+
+    test('the test fixture is one', () {
+      expect(jpegSize(fakeJpeg(23, width: 1, height: 1)), (1, 1));
+      expect(jpegSize(fakeJpeg(26, width: 40, height: 30)), (40, 30));
+      final big = fakeJpeg(200000, width: 1280, height: 960);
+      expect(big, hasLength(200000));
+      expect(jpegSize(big), (1280, 960));
+    });
+  });
+
   group('ProfileCard', () {
     test('round trip through a rumor', () {
-      final bytes = Uint8List.fromList(List.generate(500, (i) => i % 256));
+      final bytes = fakeJpeg(500, width: 256, height: 256);
       final rumor = ProfileCard(
         version: 3,
         image: bytes,
@@ -80,6 +119,20 @@ void main() {
       expect(card.version, 3);
       expect(card.image, bytes);
       expect(card.wantsYours, isTrue);
+    });
+
+    test('a photo that is not a JPEG, or a huge one, is rejected', () {
+      ProfileCard? through(Uint8List image) => ProfileCard.fromRumor(
+        ProfileCard(
+          version: 1,
+          image: image,
+        ).toRumor(sender: 'a' * 64, recipient: 'b' * 64),
+      );
+      final png = img.encodePng(img.Image(width: 8, height: 8));
+      expect(through(png), isNull);
+      expect(through(Uint8List.fromList(List.filled(300, 7))), isNull);
+      expect(through(fakeJpeg(300, width: 9000, height: 16)), isNull);
+      expect(through(fakeJpeg(300, width: 1024, height: 1024)), isNotNull);
     });
 
     test('removal card has no image', () {
@@ -115,7 +168,7 @@ void main() {
       );
       final rumor = ProfileCard(
         version: 1,
-        image: Uint8List(maxPhotoBytes),
+        image: fakeJpeg(maxPhotoBytes, width: 256, height: 256),
       ).toRumor(sender: me.publicKey, recipient: me.publicKey);
       final wrap = await Nip17.wrap(
         sender: me,
